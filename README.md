@@ -79,3 +79,20 @@ npm run dev
 
 领域：应用开发
 子方向：web前端
+
+## 评估归属与濒危抢救
+
+- **归属改派整笔生效**：`POST /api/cross/evaluation/relations` 先校验传承人、
+  门类和乐观版本，任一项不合法就整笔拒绝（400/409），不会出现传承人已改、
+  门类报错的半截写入。拒绝后原已发布评估的传承人和门类都不变。
+- **发布快照**：`POST /api/cross/evaluation/{id}/publish` 每次发布都把评分结果、
+  评估对象、传承人、门类整体冻成一份快照。改派只动草稿归属，重新发布才换依据。
+  `GET /api/cross/evaluation/{id}/ownership` 核对当前归属与已发布依据是否成对。
+- **抢救编排**：`POST /api/cross/emer_rescue/arrange` 只读发布快照，按评分从高到低
+  排优先项目；每个项目四元组（评分、评估对象、传承人、门类）来自同一笔已发布评估。
+  带 `expected_versions` 时若期间评估被改派会返回 409，不写入任何编排。
+- **回执可还原**：`POST /api/cross/emer_rescue/confirm` 确认后生成回执，
+  `GET /api/cross/emer_rescue/{id}/restore` 凭回执还原确认当时的评分依据与指纹；
+  后续合法改派、重新发布都覆盖不到主回执，再次确认只追加到回执历史。
+
+对应测试：`backend/tests/test_evaluation_rescue.py`。

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services import ownership, rescue
 from app.store import store
 
 
@@ -218,24 +219,83 @@ def set_ip_right_relations(ip_right_id: int, creation_work_id: int | None = None
     return {"ok": True, "message": f"知识产权 {ipr.get('权利类型')} 已关联相应实体", "entry": ipr}
 
 
-def set_evaluation_relations(evaluation_id: int, artisan_id: int | None = None, craft_category_id: int | None = None) -> dict[str, Any]:
-    """传承评估关联传承人或技艺分类。"""
+def set_evaluation_relations(
+    evaluation_id: int,
+    artisan_id: int | None = None,
+    craft_category_id: int | None = None,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    """传承评估改派传承人或技艺分类。
+
+    这是评估对象的「归属改派」，必须整笔生效或整笔不生效：
+    先把要写入的传承人、门类全部校验一遍，任何一项不合法就整笔拒绝，
+    绝不会出现「传承人已经改掉、门类报不存在」的半截写入。
+
+    发布过的评估在改派前会先把旧归属冻结成发布快照，
+    改派只动评估行上的草稿归属，不覆盖已发布依据；
+    重新发布时才生成新的快照。
+
+    传入 expected_version 时按归属版本做乐观并发控制：
+    版本对不上（例如另一名评估员已抢先改派）则整笔拒绝，不写入任何字段。
+    """
     ev = store.find("evaluation", evaluation_id)
     if ev is None:
         return {"ok": False, "message": f"评估 {evaluation_id} 不存在"}
-    if artisan_id:
+
+    # 1) 先校验全部入参，收集待写入字段，此时不改任何数据。
+    changes: dict[str, Any] = {}
+    if artisan_id is not None:
         artisan = store.find("artisan", artisan_id)
         if artisan is None:
             return {"ok": False, "message": f"传承人 {artisan_id} 不存在"}
-        ev["传承人ID"] = artisan_id
-        ev["传承人姓名"] = artisan.get("姓名", "")
-    if craft_category_id:
+        changes["传承人ID"] = artisan_id
+        changes["传承人姓名"] = artisan.get("姓名", "")
+    if craft_category_id is not None:
         category = store.find("craft_category", craft_category_id)
         if category is None:
             return {"ok": False, "message": f"技艺分类 {craft_category_id} 不存在"}
-        ev["门类ID"] = craft_category_id
-        ev["门类名称"] = category.get("门类名称", "")
-    return {"ok": True, "message": f"评估 {ev.get('评估对象')} 已关联相应实体", "entry": ev}
+        changes["门类ID"] = craft_category_id
+        changes["门类名称"] = category.get("门类名称", "")
+
+    if not changes:
+        return {"ok": False, "message": "未提供需要改派的传承人或技艺分类"}
+
+    # 2) 乐观并发：版本不一致说明归属已被别人改过，整笔拒绝。
+    current_version = ownership.ownership_version(ev)
+    if expected_version is not None and int(expected_version) != current_version:
+        return {
+            "ok": False,
+            "conflict": True,
+            "message": (
+                f"评估 {evaluation_id} 归属已变更（当前版本 {current_version}，"
+                f"提交版本 {expected_version}），本次改派未写入"
+            ),
+            "version": current_version,
+        }
+
+    # 归属完全没变时保持原样，避免无意义的版本推进（例如启动引导重复关联）。
+    if all(ev.get(field) == value for field, value in changes.items()):
+        return {
+            "ok": True,
+            "message": f"评估 {ev.get('评估对象')} 归属未变化",
+            "entry": ev,
+            "version": current_version,
+            "unchanged": True,
+        }
+
+    # 3) 把改派前的已发布归属冻结下来，后续合法改派覆盖不到这份依据。
+    ownership.freeze_published_snapshot(ev)
+
+    # 4) 校验全部通过后再一次性落盘，并推进归属版本。
+    ev.update(changes)
+    ev["归属版本"] = current_version + 1
+    return {
+        "ok": True,
+        "message": f"评估 {ev.get('评估对象')} 已关联相应实体",
+        "entry": ev,
+        "version": ev["归属版本"],
+    }
+
 
 
 def set_emer_rescue_category(emer_rescue_id: int, craft_category_id: int) -> dict[str, Any]:
@@ -401,3 +461,44 @@ def bootstrap_cross_references() -> dict[str, Any]:
 
     ok_count = sum(1 for r in results if r["ok"])
     return {"ok": True, "total": len(results), "success": ok_count, "details": results}
+
+
+# ── 评估依据与抢救编排的流水线入口 ──────────────────────────────
+# 具体实现放在 rescue / ownership 模块，这里保留统一的跨模块调用面。
+
+def evaluation_effective_basis(evaluation_id: int) -> dict[str, Any] | None:
+    """读取评估当前有效的评分依据（仅来自已发布快照）。"""
+    return rescue.get_evaluation_basis(evaluation_id)
+
+
+def list_rescue_bases(craft_category_id: int) -> list[dict[str, Any]]:
+    """列出门类下所有已发布、当前有效的评分依据。"""
+    return rescue.list_published_bases(craft_category_id)
+
+
+def arrange_rescue(
+    *, emer_rescue_id: int, craft_category_id: int,
+    expected_versions: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """按门类编排抢救优先项目。"""
+    return rescue.arrange_rescue(
+        emer_rescue_id=emer_rescue_id,
+        craft_category_id=craft_category_id,
+        expected_versions=expected_versions,
+    )
+
+
+def confirm_rescue(
+    *, emer_rescue_id: int, arrangement_id: int, priority: int | None = None,
+) -> dict[str, Any]:
+    """确认抢救并生成可还原评分依据的回执。"""
+    return rescue.confirm_rescue(
+        emer_rescue_id=emer_rescue_id,
+        arrangement_id=arrangement_id,
+        priority=priority,
+    )
+
+
+def restore_rescue_basis(emer_rescue_id: int) -> dict[str, Any] | None:
+    """凭回执还原抢救项目确认时的评分依据。"""
+    return rescue.restore_basis_from_receipt(emer_rescue_id)

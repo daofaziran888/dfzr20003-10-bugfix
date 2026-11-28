@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services import pipeline
+from app.services import pipeline, rescue
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块业务"])
 
@@ -151,12 +151,134 @@ def set_ip_right_relations(ip_right_id: int, creation_work_id: int | None = None
 
 
 @router.post("/evaluation/relations")
-def set_evaluation_relations(evaluation_id: int, artisan_id: int | None = None, craft_category_id: int | None = None) -> dict[str, Any]:
-    """传承评估关联传承人或技艺分类。"""
-    result = pipeline.set_evaluation_relations(evaluation_id, artisan_id, craft_category_id)
+def set_evaluation_relations(
+    evaluation_id: int,
+    artisan_id: int | None = None,
+    craft_category_id: int | None = None,
+    expected_version: int | None = None,
+) -> dict[str, Any]:
+    """传承评估改派传承人或技艺分类（整笔生效或整笔拒绝）。"""
+    result = pipeline.set_evaluation_relations(
+        evaluation_id, artisan_id, craft_category_id, expected_version)
+    if not result["ok"]:
+        if result.get("conflict"):
+            raise HTTPException(status_code=409, detail=result["message"])
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@router.get("/evaluation/{evaluation_id}/basis")
+def get_evaluation_basis(evaluation_id: int) -> dict[str, Any]:
+    """读取一笔评估当前有效的评分依据（仅来自已发布快照）。"""
+    basis = rescue.get_evaluation_basis(evaluation_id)
+    if basis is None:
+        raise HTTPException(status_code=404, detail=f"评估 {evaluation_id} 没有已发布的评分依据")
+    return {"ok": True, "basis": basis}
+
+
+@router.get("/emer_rescue/bases")
+def list_emer_rescue_bases(craft_category_id: int) -> dict[str, Any]:
+    """列出门类下可用于抢救编排的已发布评分依据。"""
+    bases = rescue.list_published_bases(craft_category_id)
+    return {"ok": True, "total": len(bases), "bases": bases}
+
+
+@router.post("/emer_rescue/arrange")
+def arrange_emer_rescue(
+    emer_rescue_id: int,
+    craft_category_id: int,
+    expected_versions: str = "",
+) -> dict[str, Any]:
+    """按门类编排抢救优先项目；expected_versions 形如 "1:3,2:1"。
+
+    同一次编排读取的评分、评估对象和门类都出自同一笔已发布评估。
+    """
+    versions: dict[int, int] = {}
+    for chunk in expected_versions.split(","):
+        if not chunk.strip():
+            continue
+        try:
+            key, value = chunk.split(":")
+            versions[int(key.strip())] = int(value.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"expected_versions 格式错误：{chunk}")
+    result = rescue.arrange_rescue(
+        emer_rescue_id=emer_rescue_id,
+        craft_category_id=craft_category_id,
+        expected_versions=versions or None,
+    )
+    if not result["ok"]:
+        if result.get("conflict"):
+            raise HTTPException(status_code=409, detail=result["message"])
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@router.get("/emer_rescue/arrange/{arrangement_id}")
+def get_emer_rescue_arrangement(arrangement_id: int) -> dict[str, Any]:
+    arrangement = rescue.get_arrangement(arrangement_id)
+    if arrangement is None:
+        raise HTTPException(status_code=404, detail=f"编排 {arrangement_id} 不存在")
+    return {"ok": True, "arrangement": arrangement}
+
+
+@router.post("/emer_rescue/confirm")
+def confirm_emer_rescue(
+    emer_rescue_id: int, arrangement_id: int, priority: int | None = None,
+) -> dict[str, Any]:
+    """确认抢救并落回执，评分依据从此可凭回执独立还原。"""
+    result = rescue.confirm_rescue(
+        emer_rescue_id=emer_rescue_id,
+        arrangement_id=arrangement_id,
+        priority=priority,
+    )
     if not result["ok"]:
         raise HTTPException(status_code=400, detail=result["message"])
     return result
+
+
+@router.get("/emer_rescue/{emer_rescue_id}/receipt")
+def get_emer_rescue_receipt(emer_rescue_id: int) -> dict[str, Any]:
+    receipt = rescue.get_receipt(emer_rescue_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"抢救项目 {emer_rescue_id} 没有确认回执")
+    return {"ok": True, "receipt": receipt}
+
+
+@router.get("/emer_rescue/{emer_rescue_id}/restore")
+def restore_emer_rescue_basis(emer_rescue_id: int) -> dict[str, Any]:
+    """凭回执还原抢救项目确认时的评分依据。"""
+    restored = rescue.restore_basis_from_receipt(emer_rescue_id)
+    if restored is None:
+        raise HTTPException(status_code=404, detail=f"抢救项目 {emer_rescue_id} 没有可还原的回执")
+    return {"ok": True, **restored}
+
+
+@router.post("/evaluation/{evaluation_id}/publish")
+def publish_evaluation(evaluation_id: int, expected_version: int | None = None) -> dict[str, Any]:
+    """发布评估；带 expected_version 时做乐观并发控制。"""
+    from app.services import service_for
+
+    service = service_for("evaluation")
+    result = service.publish(evaluation_id, expected_version) if service else {
+        "ok": False, "message": "评估服务不可用"}
+    if not result["ok"]:
+        if result.get("conflict"):
+            raise HTTPException(status_code=409, detail=result["message"])
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@router.get("/evaluation/{evaluation_id}/ownership")
+def get_evaluation_ownership(evaluation_id: int) -> dict[str, Any]:
+    """核对评估当前归属、归属版本和已发布依据是否成对。"""
+    from app.services import service_for
+
+    service = service_for("evaluation")
+    result = service.ownership(evaluation_id) if service else None
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"评估 {evaluation_id} 不存在")
+    return {"ok": True, **result}
 
 
 @router.post("/emer_rescue/category")
